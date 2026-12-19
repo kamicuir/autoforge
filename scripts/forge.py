@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Forge one new project with an LLM, verify it, and publish it.
+
+The script asks an OpenAI-compatible chat completions endpoint for a complete
+small Python project (JSON), validates the response, writes it under
+``projects/<slug>/``, runs the generated unit tests and a CLI smoke test, asks
+the model to repair the project if anything fails, updates the root README
+index, commits and pushes, and writes a JSON/Markdown report.
+
+Environment:
+  BEICHEN_API_KEY (or AI_API_KEY)   API key for the model endpoint
+  AI_API_BASE                       default https://api.beichenapi.com/v1
+  AI_MODEL                          default deepseek-v4-pro
+  GITHUB_TOKEN                      token with contents: write on the repo
+  GITHUB_REPOSITORY                 owner/name of the forge repository
+  GITHUB_SERVER_URL, GITHUB_RUN_ID  used to build the run URL in reports
+
+Usage:
+  python scripts/forge.py [--report-dir forge-report]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+PROJECTS_DIR = ROOT / "projects"
+README_PATH = ROOT / "README.md"
+README_START = "<!-- PROJECTS:START -->"
+README_END = "<!-- PROJECTS:END -->"
+
+API_BASE = (os.environ.get("AI_API_BASE") or "https://api.beichenapi.com/v1").rstrip("/")
+API_KEY = os.environ.get("BEICHEN_API_KEY") or os.environ.get("AI_API_KEY") or ""
+MODEL = os.environ.get("AI_MODEL") or "deepseek-v4-pro"
+
+SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,3}$")
+PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
+TOPIC_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,24}$")
+ALLOWED_EXTS = {".py", ".md", ".txt", ".toml", ".json", ".cfg", ".ini", ".yml", ".yaml"}
+MAX_FILES = 30
+MAX_FILE_BYTES = 150_000
+MAX_TOTAL_BYTES = 450_000
+MAX_ROUNDS = 3
+MIN_TESTS = 3
+
+LICENSE_TEXT = """MIT License
+
+Copyright (c) 2026 kamicuir
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+"""
+
+SYSTEM_PROMPT = """You are a staff open-source engineer who designs and ships small, polished, genuinely useful Python tools.
+
+Return ONE brand-new project as a single strict JSON object (no markdown fences, no commentary) with exactly this shape:
+{
+  "slug": "kebab-case-name",
+  "title": "Short Human Title",
+  "tagline": "One sentence pitch (at most 120 characters)",
+  "description": "Two or three sentences about what it does and who it is for",
+  "topics": ["python", "cli", "..."],
+  "files": {
+    "README.md": "full markdown",
+    "LICENSE": "full MIT license text",
+    "<package>/__init__.py": "...",
+    "<package>/__main__.py": "...",
+    "<package>/<module>.py": "...",
+    "tests/__init__.py": "",
+    "tests/test_<name>.py": "..."
+  }
+}
+
+Hard requirements:
+1. Python 3.9+ standard library ONLY. No third-party imports, no network access, no installs needed.
+2. slug: 2-4 kebab-case words (lowercase letters, digits, single hyphens), e.g. "ini-doctor". The package directory must be the slug with hyphens replaced by underscores. It must contain __init__.py and __main__.py so `python -m <package> --help` works from the project directory.
+3. The tool must be runnable as `python -m <package> ...` using argparse, with a meaningful --help and a clear, genuinely useful command-line interface. Prefer tools with real algorithmic or systems substance (parsers, encoders, diffing, scheduling, data validation, terminal utilities) over thin wrappers or trivial toys.
+4. Deterministic and self-contained: tests must not touch the network, must not depend on the current clock, timezone or locale, and must only write inside tempfile directories.
+5. Tests: tests/__init__.py plus at least 6 meaningful unittest test methods covering core logic and edge cases. They must pass with `python -m unittest discover -s tests -t .` run from the project directory.
+6. README.md (at least 50 lines): title, one-line pitch, why it exists, features, quick start with realistic copy-pasteable examples and their real output, how it works (brief), tests, MIT license note. No external images and no links to files that do not exist.
+7. LICENSE: the full MIT License text, Copyright (c) 2026 kamicuir.
+8. No placeholders, TODOs, ellipses, pseudo-code or incomplete files. Every file must be complete and runnable as-is.
+9. Do not duplicate or lightly repackage any project in the EXISTING PROJECTS list. Pick a fresh, distinct idea that a developer would genuinely find useful.
+10. Clean, well-structured code: type hints, docstrings, small functions, clear error messages, proper exit codes.
+11. Keep the project compact: roughly 300-600 lines of Python across 2-4 source files, so the whole JSON stays complete within one response.
+
+Output only the JSON object.
+"""
+
+
+class ForgeError(RuntimeError):
+    """Raised when a project cannot be generated, verified or published."""
+
+
+def _redact(text: str) -> str:
+    out = str(text)
+    for secret in (API_KEY, os.environ.get("GITHUB_TOKEN", "")):
+        if secret and len(secret) > 6:
+            out = out.replace(secret, "***")
+    return out
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _tail(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+# --------------------------------------------------------------------------- #
+# Model access
+# --------------------------------------------------------------------------- #
+
+
+def chat(messages: List[dict], max_tokens: int = 16000, temperature: float = 0.9,
+         timeout: float = 600.0, attempts: int = 3) -> str:
+    """Call the chat completions endpoint and return the assistant content."""
+    if not API_KEY:
+        raise ForgeError("BEICHEN_API_KEY is not configured")
+    payload = {
+        "model": MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    last_error = ""
+    for attempt in range(1, attempts + 1):
+        request = urllib.request.Request(
+            API_BASE + "/chat/completions",
+            data=data,
+            headers={
+                "Authorization": "Bearer " + API_KEY,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = json.loads(response.read().decode("utf-8", errors="replace"))
+            choices = body.get("choices") or []
+            if not choices:
+                raise ForgeError("model response has no choices: %s" % _tail(json.dumps(body), 500))
+            message = choices[0].get("message") or {}
+            content = message.get("content") or ""
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+            if not content.strip():
+                raise ForgeError("model returned empty content (finish_reason=%s)" % choices[0].get("finish_reason"))
+            return content
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            last_error = "HTTP %s: %s" % (exc.code, _tail(detail, 500))
+            if exc.code not in (408, 409, 429) and exc.code < 500:
+                raise ForgeError("model request failed (%s)" % last_error)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_error = "%s: %s" % (type(exc).__name__, exc)
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+    raise ForgeError("model request failed after %d attempts (%s)" % (attempts, _redact(last_error)))
+
+
+# --------------------------------------------------------------------------- #
+# Project spec parsing and validation
+# --------------------------------------------------------------------------- #
+
+
+def extract_json(text: str) -> dict:
+    """Parse the first JSON object from a model response (tolerates fences)."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        pass
+    start = stripped.find("{")
+    if start < 0:
+        raise ValueError("response does not contain a JSON object")
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(stripped[start:])
+    except ValueError as exc:
+        raise ValueError("could not parse JSON object: %s" % exc)
+    return obj
+
+
+def validate_spec(spec: object, existing_slugs: set) -> List[str]:
+    """Return a list of problems with a generated project spec (empty if valid)."""
+    if not isinstance(spec, dict):
+        return ["response is not a JSON object"]
+    errors: List[str] = []
+    slug = spec.get("slug")
+    if not isinstance(slug, str) or not SLUG_RE.match(slug) or len(slug) > 40:
+        errors.append("slug must be 2-4 kebab-case words matching [a-z][a-z0-9]*(-[a-z0-9]+){1,3}")
+        slug = ""
+    elif slug in existing_slugs:
+        errors.append("slug %r already exists; choose a different project" % slug)
+
+    for field, lo, hi in (("title", 3, 80), ("tagline", 10, 140), ("description", 20, 500)):
+        value = spec.get(field)
+        if not isinstance(value, str) or not (lo <= len(value.strip()) <= hi):
+            errors.append("%s must be a string of %d-%d characters" % (field, lo, hi))
+
+    topics = spec.get("topics")
+    if not isinstance(topics, list) or not (1 <= len(topics) <= 8):
+        errors.append("topics must be a list of 1-8 lowercase tags")
+    else:
+        for topic in topics:
+            if not isinstance(topic, str) or not TOPIC_RE.match(topic):
+                errors.append("invalid topic %r (lowercase letters, digits and hyphens only)" % (topic,))
+                break
+
+    files = spec.get("files")
+    if not isinstance(files, dict) or not files:
+        errors.append("files must be a non-empty object mapping relative paths to file contents")
+        return errors
+    if len(files) > MAX_FILES:
+        errors.append("too many files (%d > %d)" % (len(files), MAX_FILES))
+    total = 0
+    for name, content in files.items():
+        if not isinstance(name, str) or not isinstance(content, str):
+            errors.append("every file entry must map a string path to string content")
+            continue
+        if name.startswith("/") or "\\" in name or not PATH_RE.match(name) or any(
+            segment in ("", ".", "..") for segment in name.split("/")
+        ):
+            errors.append("unsafe file path %r" % name)
+            continue
+        if len(name) > 120:
+            errors.append("file path too long: %r" % name[:60])
+            continue
+        if Path(name).suffix.lower() not in ALLOWED_EXTS:
+            errors.append("file %r has a disallowed extension (allowed: %s)" % (name, ", ".join(sorted(ALLOWED_EXTS))))
+            continue
+        size = len(content.encode("utf-8"))
+        if size == 0 and name != "tests/__init__.py":
+            errors.append("file %r is empty" % name)
+        if size > MAX_FILE_BYTES:
+            errors.append("file %r is too large (%d bytes)" % (name, size))
+        total += size
+    if total > MAX_TOTAL_BYTES:
+        errors.append("project is too large (%d bytes > %d)" % (total, MAX_TOTAL_BYTES))
+
+    readme = files.get("README.md")
+    if not isinstance(readme, str) or len(readme.strip()) < 600:
+        errors.append("files must include a complete README.md (at least ~50 lines)")
+
+    pkg = slug.replace("-", "_") if slug else ""
+    if pkg:
+        if pkg + "/__init__.py" not in files:
+            errors.append("files must include %s/__init__.py" % pkg)
+        if pkg + "/__main__.py" not in files:
+            errors.append("files must include %s/__main__.py so `python -m %s --help` works" % (pkg, pkg))
+        if not any(
+            name.startswith(pkg + "/") and name.endswith(".py") and name not in (pkg + "/__init__.py", pkg + "/__main__.py")
+            for name in files
+        ):
+            errors.append("files must include the implementation modules under %s/" % pkg)
+    if "tests/__init__.py" not in files:
+        errors.append("files must include tests/__init__.py")
+    if not any(name.startswith("tests/test_") and name.endswith(".py") for name in files):
+        errors.append("files must include at least one tests/test_*.py module")
+    return errors
+
+
+# --------------------------------------------------------------------------- #
+# Workspace helpers
+# --------------------------------------------------------------------------- #
+
+
+def load_projects() -> List[dict]:
+    projects: List[dict] = []
+    if not PROJECTS_DIR.is_dir():
+        return projects
+    for entry in sorted(PROJECTS_DIR.iterdir()):
+        if not entry.is_dir():
+            continue
+        meta_path = entry / "meta.json"
+        meta: dict = {"slug": entry.name}
+        if meta_path.exists():
+            try:
+                meta.update(json.loads(meta_path.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                pass
+        meta.setdefault("title", entry.name)
+        meta.setdefault("tagline", "")
+        meta.setdefault("created_at", "")
+        projects.append(meta)
+    return projects
+
+
+def build_user_prompt(existing: List[dict], date_str: str) -> str:
+    if existing:
+        lines = [
+            "- %s: %s" % (item.get("slug", "?"), item.get("tagline") or item.get("description", ""))
+            for item in existing
+        ]
+        listing = "\n".join(lines)
+    else:
+        listing = "(none yet)"
+    return (
+        "Create the next project for the autoforge repository (today is %s).\n\n"
+        "EXISTING PROJECTS (do not duplicate or lightly repackage them):\n%s\n\n"
+        "Pick a fresh idea from a different area (developer tooling, text and data formats, "
+        "CLI productivity, encoding, algorithms, testing, file organisation, ...). "
+        "Output the JSON object now." % (date_str, listing)
+    )
+
+
+def write_project(spec: dict) -> Path:
+    slug = spec["slug"]
+    project_dir = PROJECTS_DIR / slug
+    if project_dir.exists():
+        raise ForgeError("project directory already exists: %s" % project_dir)
+    project_dir.mkdir(parents=True)
+    files: Dict[str, str] = dict(spec["files"])
+    if "LICENSE" not in files:
+        files["LICENSE"] = LICENSE_TEXT
+    for name, content in files.items():
+        target = project_dir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+    return project_dir
+
+
+def write_meta(spec: dict, tests: int, created_at: str) -> None:
+    project_dir = PROJECTS_DIR / spec["slug"]
+    files = sorted(list(spec["files"].keys()) + ([] if "LICENSE" in spec["files"] else ["LICENSE"]))
+    meta = {
+        "slug": spec["slug"],
+        "title": spec["title"],
+        "tagline": spec["tagline"],
+        "description": spec["description"],
+        "topics": spec["topics"],
+        "created_at": created_at,
+        "model": MODEL,
+        "tests": tests,
+        "files": files,
+    }
+    (project_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+
+
+def clean_caches(project_dir: Path) -> None:
+    for cache in list(project_dir.rglob("__pycache__")):
+        shutil.rmtree(cache, ignore_errors=True)
+    for compiled in list(project_dir.rglob("*.pyc")):
+        try:
+            compiled.unlink()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Verification
+# --------------------------------------------------------------------------- #
+
+
+def _run(args: List[str], cwd: Path, timeout: int) -> Tuple[int, str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run(
+            args,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after %d seconds" % timeout
+    return proc.returncode, ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+
+
+def run_project_checks(project_dir: Path, slug: str) -> Tuple[int, List[str]]:
+    pkg = slug.replace("-", "_")
+    problems: List[str] = []
+    code, output = _run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", ".", "-v"],
+        project_dir,
+        180,
+    )
+    match = re.search(r"Ran (\d+) tests?", output)
+    tests = int(match.group(1)) if match else 0
+    if code != 0:
+        problems.append("unit tests failed (exit %d):\n%s" % (code, _tail(output, 2500)))
+    elif tests < MIN_TESTS:
+        problems.append("expected at least %d passing unit tests, found %d" % (MIN_TESTS, tests))
+    else:
+        help_code, help_output = _run([sys.executable, "-m", pkg, "--help"], project_dir, 60)
+        if help_code != 0:
+            problems.append(
+                "`python -m %s --help` failed (exit %d):\n%s" % (pkg, help_code, _tail(help_output, 1200))
+            )
+        elif "usage" not in help_output.lower():
+            problems.append("`python -m %s --help` did not print a usage line" % pkg)
+    return tests, problems
+
+
+def repair_prompt(errors: List[str]) -> str:
+    lines = ["The project you returned was rejected for these reasons:", ""]
+    lines += ["- %s" % error for error in errors]
+    lines += ["", "Fix every problem and return the complete corrected JSON object (same schema, no fences)."]
+    return "\n".join(lines)
+
+
+def generate_project(existing: List[dict]) -> Tuple[dict, Path, int, List[dict]]:
+    date_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": build_user_prompt(existing, date_str)},
+    ]
+    existing_slugs = {item.get("slug", "") for item in existing}
+    rounds: List[dict] = []
+    last_errors: List[str] = []
+    for round_no in range(1, MAX_ROUNDS + 1):
+        content = chat(messages)
+        spec: object = None
+        try:
+            spec = extract_json(content)
+            errors = validate_spec(spec, existing_slugs)
+        except ValueError as exc:
+            errors = [str(exc)]
+        tests = 0
+        if not errors and isinstance(spec, dict):
+            project_dir = write_project(spec)
+            tests, errors = run_project_checks(project_dir, spec["slug"])
+            if not errors:
+                rounds.append({"round": round_no, "tests": tests, "status": "passed"})
+                return spec, project_dir, tests, rounds
+            shutil.rmtree(project_dir, ignore_errors=True)
+        last_errors = errors
+        rounds.append({"round": round_no, "status": "rejected", "errors": errors})
+        if round_no < MAX_ROUNDS:
+            messages.append({"role": "assistant", "content": content})
+            messages.append({"role": "user", "content": repair_prompt(errors)})
+    raise ForgeError("could not produce a valid project after %d rounds: %s" % (MAX_ROUNDS, "; ".join(last_errors[:3])))
+
+
+# --------------------------------------------------------------------------- #
+# Index, git and report
+# --------------------------------------------------------------------------- #
+
+
+def render_index(projects: List[dict]) -> str:
+    lines = [README_START, "", "| Project | Pitch | Added |", "|---|---|---|"]
+    for item in sorted(projects, key=lambda x: (x.get("created_at", ""), x.get("slug", ""))):
+        title = str(item.get("title", item.get("slug", ""))).replace("|", "\\|")
+        tagline = str(item.get("tagline", "")).replace("|", "\\|")
+        added = str(item.get("created_at", ""))[:10]
+        lines.append("| [%s](projects/%s/) | %s | %s |" % (title, item.get("slug", ""), tagline, added))
+    lines += ["", README_END]
+    return "\n".join(lines)
+
+
+def update_readme() -> None:
+    block = render_index(load_projects())
+    if README_PATH.exists():
+        text = README_PATH.read_text(encoding="utf-8")
+    else:
+        text = "# autoforge\n"
+    if README_START in text and README_END in text:
+        before = text.split(README_START, 1)[0]
+        after = text.split(README_END, 1)[1]
+        text = before + block + after
+    else:
+        text = text.rstrip() + "\n\n" + block + "\n"
+    README_PATH.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _git(args: List[str], check: bool = True) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if check and proc.returncode != 0:
+        raise ForgeError("git %s failed: %s" % (args[0], _redact(_tail(proc.stderr or proc.stdout, 600))))
+    return (proc.stdout or "").strip()
+
+
+def commit_and_push(slug: str, tagline: str) -> str:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not token or not repo:
+        raise ForgeError("GITHUB_TOKEN and GITHUB_REPOSITORY are required to publish")
+    _git(["config", "user.name", "github-actions[bot]"])
+    _git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+    _git(["add", "-A"])
+    if not _git(["status", "--porcelain"]):
+        raise ForgeError("nothing to commit after generating the project")
+    _git(["commit", "-m", "feat(forge): add %s — %s" % (slug, tagline)])
+    _git(["pull", "--rebase", "origin", "HEAD"], check=False)
+    remote = "https://x-access-token:%s@github.com/%s.git" % (token, repo)
+    _git(["push", remote, "HEAD:main"])
+    return _git(["rev-parse", "HEAD"])
+
+
+def _run_url() -> str:
+    server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    run_id = os.environ.get("GITHUB_RUN_ID") or ""
+    if repo and run_id:
+        return "%s/%s/actions/runs/%s" % (server, repo, run_id)
+    return ""
+
+
+def render_markdown(report: dict) -> str:
+    project = report.get("project") or {}
+    lines: List[str] = []
+    if report.get("status") == "passed":
+        lines.append("# autoforge run: passed")
+    else:
+        lines.append("# autoforge run: failed")
+    lines.append("")
+    lines.append("- Generated: %s" % report.get("generated_at", ""))
+    lines.append("- Model: `%s`" % report.get("model", ""))
+    if report.get("run_url"):
+        lines.append("- Workflow run: %s" % report["run_url"])
+    if report.get("commit"):
+        lines.append("- Commit: `%s`" % report["commit"])
+    if project:
+        lines += [
+            "",
+            "## New project: %s (`%s`)" % (project.get("title", ""), project.get("slug", "")),
+            "",
+            "> %s" % project.get("tagline", ""),
+            "",
+            project.get("description", ""),
+            "",
+            "- Unit tests passed: %s" % project.get("tests", 0),
+            "- Files published: %s" % project.get("file_count", 0),
+            "- Topics: %s" % ", ".join(project.get("topics", [])),
+            "",
+            "| File | Bytes |",
+            "|---|---|",
+        ]
+        for name, size in project.get("file_sizes", {}).items():
+            lines.append("| `%s` | %d |" % (name, size))
+    if report.get("rounds"):
+        lines += ["", "## Generation rounds", ""]
+        for item in report["rounds"]:
+            if item.get("status") == "passed":
+                lines.append("- Round %d: passed (%d unit tests)" % (item["round"], item.get("tests", 0)))
+            else:
+                first = (item.get("errors") or ["unknown error"])[0].splitlines()[0]
+                lines.append("- Round %d: rejected — %s" % (item["round"], first[:200]))
+    if report.get("error"):
+        lines += ["", "## Error", "", "```", str(report["error"])[:3000], "```"]
+    return "\n".join(lines) + "\n"
+
+
+def write_report(report: dict, report_dir: str) -> None:
+    if not report_dir:
+        return
+    directory = Path(report_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    (directory / "report.md").write_text(render_markdown(report), encoding="utf-8", newline="\n")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Forge and publish one new AI-generated project")
+    parser.add_argument("--report-dir", default="")
+    args = parser.parse_args(argv)
+
+    started = _utc_now()
+    report: dict = {
+        "schema": 1,
+        "generated_at": started,
+        "status": "failed",
+        "model": MODEL,
+        "run_url": _run_url(),
+        "commit": None,
+        "project": None,
+        "rounds": [],
+        "error": None,
+    }
+    project_dir: Optional[Path] = None
+    committed = False
+    rc = 1
+    try:
+        existing = load_projects()
+        spec, project_dir, tests, rounds = generate_project(existing)
+        report["rounds"] = rounds
+        clean_caches(project_dir)
+        write_meta(spec, tests, started)
+        update_readme()
+        project = {
+            "slug": spec["slug"],
+            "title": spec["title"],
+            "tagline": spec["tagline"],
+            "description": spec["description"],
+            "topics": spec["topics"],
+            "tests": tests,
+            "file_count": len(spec["files"]) + (0 if "LICENSE" in spec["files"] else 1),
+            "file_sizes": {
+                name: len(content.encode("utf-8"))
+                for name, content in sorted(spec["files"].items())
+            },
+        }
+        if "LICENSE" not in spec["files"]:
+            project["file_sizes"]["LICENSE"] = len(LICENSE_TEXT.encode("utf-8"))
+        commit = commit_and_push(spec["slug"], spec["tagline"])
+        committed = True
+        report.update(status="passed", project=project, commit=commit)
+        print("[PASS] forged %s (%s) with %d passing unit tests; commit %s" % (spec["slug"], spec["title"], tests, commit[:7]))
+        rc = 0
+    except Exception as exc:  # noqa: BLE001 - every failure must end up in the report
+        message = _redact(str(exc)) or type(exc).__name__
+        report["error"] = message
+        print("[FAIL] %s" % message)
+    finally:
+        if project_dir is not None and not committed:
+            shutil.rmtree(project_dir, ignore_errors=True)
+            _git(["checkout", "--", "README.md"], check=False)
+
+    write_report(report, args.report_dir)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

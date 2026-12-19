@@ -1,0 +1,115 @@
+name: AI forge
+
+on:
+  schedule:
+    # Daily check at 03:00 UTC. scripts/cadence.py only lets the forge run
+    # when at least 60 hours have passed since the last successful scheduled
+    # run, which gives one new project roughly every 3 days without
+    # month-boundary cron drift.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      drill_failure:
+        description: "Inject a failure to verify retries and alerting (drill only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+  issues: write
+
+concurrency:
+  group: ai-forge
+  cancel-in-progress: false
+
+jobs:
+  forge:
+    name: Forge project
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Check 3-day cadence
+        id: cadence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: python scripts/cadence.py
+
+      - name: Forge and publish a new project (up to 3 attempts)
+        id: forge
+        if: steps.cadence.outputs.run == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEICHEN_API_KEY: ${{ secrets.BEICHEN_API_KEY }}
+          AI_API_BASE: https://api.beichenapi.com/v1
+          AI_MODEL: deepseek-v4-pro
+          DRILL_FAILURE: ${{ inputs.drill_failure }}
+        run: |
+          for attempt in 1 2 3; do
+            echo "::group::Forge attempt ${attempt}/3"
+            set +e
+            if [ "${DRILL_FAILURE}" = "true" ]; then
+              echo "::error::Drill failure injected via workflow_dispatch input"
+              rc=1
+            else
+              python scripts/forge.py --report-dir forge-report
+              rc=$?
+            fi
+            set -e
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
+              echo "Forge run succeeded on attempt ${attempt}"
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 15))
+              echo "::warning::Forge attempt ${attempt} failed (exit ${rc}); retrying in ${delay}s"
+              sleep "${delay}"
+            fi
+          done
+          echo "::error::Forge run failed after 3 attempts"
+          exit 1
+
+      - name: Write job summary
+        if: always() && steps.cadence.outputs.run == 'true'
+        run: |
+          if [ -f forge-report/report.md ]; then
+            cat forge-report/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## AI forge"
+              echo
+              echo "No report was generated (drill failure or crash before reporting)."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload forge report
+        if: always() && steps.cadence.outputs.run == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: forge-report-${{ github.run_id }}
+          path: forge-report/
+          retention-days: 90
+          if-no-files-found: ignore
+
+      - name: Notify failure via GitHub issue
+        if: failure() && steps.cadence.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python scripts/notify_issue.py --mode failure --report forge-report/report.json --run-url "$RUN_URL"
+
+      - name: Close resolved alert issue
+        if: success() && steps.cadence.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python scripts/notify_issue.py --mode recovery --run-url "$RUN_URL"
