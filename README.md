@@ -7,6 +7,11 @@ Every three days a GitHub Actions workflow asks a large language model to design
 ## Projects
 
 <!-- PROJECTS:START -->
+
+| Project | Pitch | Added |
+|---|---|---|
+| [Cron Explain](projects/cron-explain/) | Parse 5-field cron expressions and explain when they will next fire. | 2026-12-19 |
+
 <!-- PROJECTS:END -->
 
 ## How it works

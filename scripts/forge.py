@@ -101,15 +101,16 @@ Return ONE brand-new project as a single strict JSON object (no markdown fences,
 Hard requirements:
 1. Python 3.9+ standard library ONLY. No third-party imports, no network access, no installs needed.
 2. slug: 2-4 kebab-case words (lowercase letters, digits, single hyphens), e.g. "ini-doctor". The package directory must be the slug with hyphens replaced by underscores. It must contain __init__.py and __main__.py so `python -m <package> --help` works from the project directory.
-3. The tool must be runnable as `python -m <package> ...` using argparse, with a meaningful --help and a clear, genuinely useful command-line interface. Prefer tools with real algorithmic or systems substance (parsers, encoders, diffing, scheduling, data validation, terminal utilities) over thin wrappers or trivial toys.
+3. The tool must be runnable as `python -m <package> ...` with argparse, a meaningful --help (including a "usage:" line) and a genuinely useful command-line interface. Prefer tools with real algorithmic or systems substance (parsers, encoders, diffing, scheduling, data validation, terminal utilities) over thin wrappers or trivial toys.
 4. Deterministic and self-contained: tests must not touch the network, must not depend on the current clock, timezone or locale, and must only write inside tempfile directories.
-5. Tests: tests/__init__.py plus at least 6 meaningful unittest test methods covering core logic and edge cases. They must pass with `python -m unittest discover -s tests -t .` run from the project directory.
-6. README.md (at least 50 lines): title, one-line pitch, why it exists, features, quick start with realistic copy-pasteable examples and their real output, how it works (brief), tests, MIT license note. No external images and no links to files that do not exist.
+5. Tests: tests/__init__.py plus ONE tests/test_<name>.py module with 6-8 unittest test methods covering the core logic and edge cases through public functions and CLI invocations. Assert only behaviour your implementation actually provides. They must pass with `python -m unittest discover -s tests -t .` run from the project directory.
+6. README.md (25-40 lines): title, one-line pitch, why it exists, features, quick start with realistic copy-pasteable examples and their real output, how it works (brief), tests, MIT license note. No external images and no links to files that do not exist.
 7. LICENSE: the full MIT License text, Copyright (c) 2026 kamicuir.
 8. No placeholders, TODOs, ellipses, pseudo-code or incomplete files. Every file must be complete and runnable as-is.
 9. Do not duplicate or lightly repackage any project in the EXISTING PROJECTS list. Pick a fresh, distinct idea that a developer would genuinely find useful.
 10. Clean, well-structured code: type hints, docstrings, small functions, clear error messages, proper exit codes.
-11. Keep the project compact: roughly 300-600 lines of Python across 2-4 source files, so the whole JSON stays complete within one response.
+11. Be compact: 2 Python modules totaling 130-220 lines, one test module, a short README. The whole JSON must stay under about 10000 characters so the response finishes quickly and completely; never pad with repetitive tests or long prose.
+12. Before answering, trace every test against your implementation line by line and fix any mismatch.
 
 Output only the JSON object.
 """
@@ -117,6 +118,14 @@ Output only the JSON object.
 
 class ForgeError(RuntimeError):
     """Raised when a project cannot be generated, verified or published."""
+
+
+class TruncatedOutput(ForgeError):
+    """Raised when the model stops because it hit the output token limit."""
+
+    def __init__(self, message: str, content: str) -> None:
+        super().__init__(message)
+        self.content = content
 
 
 def _redact(text: str) -> str:
@@ -141,9 +150,9 @@ def _tail(text: str, limit: int) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def chat(messages: List[dict], max_tokens: int = 16000, temperature: float = 0.9,
-         timeout: float = 600.0, attempts: int = 3) -> str:
-    """Call the chat completions endpoint and return the assistant content."""
+def chat(messages: List[dict], max_tokens: int = 4500, temperature: float = 0.5,
+         timeout: float = 280.0, attempts: int = 2) -> str:
+    """Call the chat completions endpoint (streaming) and return the full content."""
     if not API_KEY:
         raise ForgeError("BEICHEN_API_KEY is not configured")
     payload = {
@@ -151,6 +160,12 @@ def chat(messages: List[dict], max_tokens: int = 16000, temperature: float = 0.9
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
+        "stream": True,
+        # The relay cuts requests at ~300s and the model reasons for minutes
+        # on complex prompts unless thinking is fully disabled (both fields
+        # are required for this endpoint).
+        "thinking": {"type": "disabled"},
+        "reasoning_effort": "none",
     }
     data = json.dumps(payload).encode("utf-8")
     last_error = ""
@@ -161,23 +176,63 @@ def chat(messages: List[dict], max_tokens: int = 16000, temperature: float = 0.9
             headers={
                 "Authorization": "Bearer " + API_KEY,
                 "Content-Type": "application/json",
-                "Accept": "application/json",
+                "Accept": "text/event-stream",
             },
             method="POST",
         )
         try:
+            chunks: List[str] = []
+            finish_reason: Optional[str] = None
+            started = time.time()
+            reported = 0
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                body = json.loads(response.read().decode("utf-8", errors="replace"))
-            choices = body.get("choices") or []
-            if not choices:
-                raise ForgeError("model response has no choices: %s" % _tail(json.dumps(body), 500))
-            message = choices[0].get("message") or {}
-            content = message.get("content") or ""
-            if isinstance(content, list):
-                content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(body)
+                    except ValueError:
+                        continue
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if isinstance(piece, str) and piece:
+                        chunks.append(piece)
+                    if choices[0].get("finish_reason"):
+                        finish_reason = choices[0]["finish_reason"]
+                    received = sum(len(part) for part in chunks)
+                    if received - reported >= 4000:
+                        reported = received
+                        print("  ... %d chars received (%.0fs)" % (received, time.time() - started), flush=True)
+            content = "".join(chunks)
+            print(
+                "  model stream finished: %d chars in %.1fs (finish_reason=%s, attempt %d)"
+                % (len(content), time.time() - started, finish_reason, attempt),
+                flush=True,
+            )
+            if finish_reason == "length":
+                raise TruncatedOutput(
+                    "model output was cut off at the token limit (finish_reason=length); "
+                    "the project must be more compact so the JSON stays complete",
+                    content,
+                )
+            if finish_reason is None:
+                raise TruncatedOutput(
+                    "model stream ended without a finish_reason (cut off before completion); "
+                    "the project must be more compact so the JSON stays complete",
+                    content,
+                )
             if not content.strip():
-                raise ForgeError("model returned empty content (finish_reason=%s)" % choices[0].get("finish_reason"))
+                raise ForgeError("model returned empty content (finish_reason=%s)" % finish_reason)
             return content
+        except TruncatedOutput:
+            raise
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -268,7 +323,7 @@ def validate_spec(spec: object, existing_slugs: set) -> List[str]:
         if len(name) > 120:
             errors.append("file path too long: %r" % name[:60])
             continue
-        if Path(name).suffix.lower() not in ALLOWED_EXTS:
+        if name != "LICENSE" and Path(name).suffix.lower() not in ALLOWED_EXTS:
             errors.append("file %r has a disallowed extension (allowed: %s)" % (name, ", ".join(sorted(ALLOWED_EXTS))))
             continue
         size = len(content.encode("utf-8"))
@@ -281,8 +336,8 @@ def validate_spec(spec: object, existing_slugs: set) -> List[str]:
         errors.append("project is too large (%d bytes > %d)" % (total, MAX_TOTAL_BYTES))
 
     readme = files.get("README.md")
-    if not isinstance(readme, str) or len(readme.strip()) < 600:
-        errors.append("files must include a complete README.md (at least ~50 lines)")
+    if not isinstance(readme, str) or len(readme.strip()) < 500:
+        errors.append("files must include a complete README.md (at least 25 lines)")
 
     pkg = slug.replace("-", "_") if slug else ""
     if pkg:
@@ -442,21 +497,40 @@ def run_project_checks(project_dir: Path, slug: str) -> Tuple[int, List[str]]:
 def repair_prompt(errors: List[str]) -> str:
     lines = ["The project you returned was rejected for these reasons:", ""]
     lines += ["- %s" % error for error in errors]
-    lines += ["", "Fix every problem and return the complete corrected JSON object (same schema, no fences)."]
+    lines += [
+        "",
+        "Fix every problem so that `python -m unittest discover -s tests -t .` and `python -m <package> --help` "
+        "both succeed from the project directory. The tests and the implementation must agree; do not leave any "
+        "failing, skipped or erroring test. Return the complete corrected JSON object (same schema, no fences), "
+        "keeping it under about 10000 characters.",
+    ]
     return "\n".join(lines)
 
 
-def generate_project(existing: List[dict]) -> Tuple[dict, Path, int, List[dict]]:
+def generate_project(existing: List[dict], rounds: List[dict]) -> Tuple[dict, Path, int]:
     date_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": build_user_prompt(existing, date_str)},
     ]
     existing_slugs = {item.get("slug", "") for item in existing}
-    rounds: List[dict] = []
     last_errors: List[str] = []
     for round_no in range(1, MAX_ROUNDS + 1):
-        content = chat(messages)
+        print("Generation round %d/%d (model %s)" % (round_no, MAX_ROUNDS, MODEL), flush=True)
+        try:
+            content = chat(messages)
+        except TruncatedOutput as exc:
+            errors = [str(exc)]
+            last_errors = errors
+            rounds.append({"round": round_no, "status": "rejected", "errors": errors})
+            print("  round %d rejected: %s" % (round_no, errors[0]), flush=True)
+            if round_no < MAX_ROUNDS:
+                messages.append({
+                    "role": "user",
+                    "content": "Your previous answer was cut off at the output token limit. Return a much more compact "
+                               "but complete project (same JSON schema, fewer lines of code and README) as strict JSON only.",
+                })
+            continue
         spec: object = None
         try:
             spec = extract_json(content)
@@ -469,10 +543,11 @@ def generate_project(existing: List[dict]) -> Tuple[dict, Path, int, List[dict]]
             tests, errors = run_project_checks(project_dir, spec["slug"])
             if not errors:
                 rounds.append({"round": round_no, "tests": tests, "status": "passed"})
-                return spec, project_dir, tests, rounds
+                return spec, project_dir, tests
             shutil.rmtree(project_dir, ignore_errors=True)
         last_errors = errors
         rounds.append({"round": round_no, "status": "rejected", "errors": errors})
+        print("  round %d rejected: %s" % (round_no, _tail("; ".join(errors), 700).replace("\n", " | ")), flush=True)
         if round_no < MAX_ROUNDS:
             messages.append({"role": "assistant", "content": content})
             messages.append({"role": "user", "content": repair_prompt(errors)})
@@ -623,11 +698,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     project_dir: Optional[Path] = None
     committed = False
+    rounds: List[dict] = []
+    report["rounds"] = rounds
     rc = 1
     try:
         existing = load_projects()
-        spec, project_dir, tests, rounds = generate_project(existing)
-        report["rounds"] = rounds
+        spec, project_dir, tests = generate_project(existing, rounds)
         clean_caches(project_dir)
         write_meta(spec, tests, started)
         update_readme()

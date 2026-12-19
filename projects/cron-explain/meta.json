@@ -1,0 +1,26 @@
+{
+  "slug": "cron-explain",
+  "title": "Cron Explain",
+  "tagline": "Parse 5-field cron expressions and explain when they will next fire.",
+  "description": "cron-explain validates standard five-field cron expressions, describes them in plain English, and computes the next N matching datetimes from a supplied reference time. It is aimed at developers who want to sanity-check schedules in scripts, CI, or documentation without a cron daemon.",
+  "topics": [
+    "python",
+    "cli",
+    "cron",
+    "scheduling",
+    "parser"
+  ],
+  "created_at": "2026-12-19T08:16:14Z",
+  "model": "deepseek-v4.1-flash",
+  "tests": 8,
+  "files": [
+    "LICENSE",
+    "LICENSE.txt",
+    "README.md",
+    "cron_explain/__init__.py",
+    "cron_explain/__main__.py",
+    "cron_explain/parser.py",
+    "tests/__init__.py",
+    "tests/test_cron_explain.py"
+  ]
+}
