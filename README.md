@@ -13,6 +13,7 @@ Every three days a GitHub Actions workflow asks a large language model to design
 | [Cron Explain](projects/cron-explain/) | Parse 5-field cron expressions and explain when they will next fire. | 2026-12-19 |
 | [INI Doctor](projects/ini-doctor/) | Validate, normalize, and lint INI configuration files straight from the command line. | 2026-12-19 |
 | [CSV Stat](projects/csv-stat/) | Per-column statistics for CSV files, straight from the command line. | 2026-12-19 |
+| [Semver Bump CLI](projects/semver-bump/) | Compare, bump, and sort semantic versions from the command line. | 2026-12-19 |
 
 <!-- PROJECTS:END -->
 

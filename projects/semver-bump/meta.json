@@ -1,0 +1,25 @@
+{
+  "slug": "semver-bump",
+  "title": "Semver Bump CLI",
+  "tagline": "Compare, bump, and sort semantic versions from the command line.",
+  "description": "A small CLI for working with semantic versions: compare two versions, bump major/minor/patch, and sort version lists from stdin. It is for developers and release engineers who need quick, scriptable version handling.",
+  "topics": [
+    "semver",
+    "cli",
+    "versioning",
+    "release",
+    "sorting"
+  ],
+  "created_at": "2026-12-19T09:41:34Z",
+  "model": "deepseek-v4.1-flash",
+  "tests": 13,
+  "files": [
+    "LICENSE",
+    "README.md",
+    "semver_bump/__init__.py",
+    "semver_bump/__main__.py",
+    "semver_bump/core.py",
+    "tests/__init__.py",
+    "tests/test_semver_bump.py"
+  ]
+}
