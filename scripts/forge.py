@@ -104,7 +104,7 @@ Hard requirements:
 3. The tool must be runnable as `python -m <package> ...` with argparse, a meaningful --help (including a "usage:" line) and a genuinely useful command-line interface. Prefer tools with real algorithmic or systems substance (parsers, encoders, diffing, scheduling, data validation, terminal utilities) over thin wrappers or trivial toys.
 4. Deterministic and self-contained: tests must not touch the network, must not depend on the current clock, timezone or locale, and must only write inside tempfile directories.
 5. Tests: tests/__init__.py plus ONE tests/test_<name>.py module with 6-8 unittest test methods covering the core logic and edge cases through public functions and CLI invocations. Assert only behaviour your implementation actually provides. They must pass with `python -m unittest discover -s tests -t .` run from the project directory.
-6. README.md (25-40 lines): title, one-line pitch, why it exists, features, quick start with realistic copy-pasteable examples and their real output, how it works (brief), tests, MIT license note. No external images and no links to files that do not exist.
+6. README.md (25-40 lines): title, one-line pitch, why it exists, features, quick start with realistic copy-pasteable examples whose output matches what the commands really print, how it works (brief), tests, MIT license note. No external images and no links to files that do not exist.
 7. LICENSE: the full MIT License text, Copyright (c) 2026 kamicuir.
 8. No placeholders, TODOs, ellipses, pseudo-code or incomplete files. Every file must be complete and runnable as-is.
 9. Do not duplicate or lightly repackage any project in the EXISTING PROJECTS list. Pick a fresh, distinct idea that a developer would genuinely find useful.
@@ -408,7 +408,7 @@ def write_project(spec: dict) -> Path:
         raise ForgeError("project directory already exists: %s" % project_dir)
     project_dir.mkdir(parents=True)
     files: Dict[str, str] = dict(spec["files"])
-    if "LICENSE" not in files:
+    if not any(name.upper().startswith("LICENSE") for name in files):
         files["LICENSE"] = LICENSE_TEXT
     for name, content in files.items():
         target = project_dir / name
@@ -419,7 +419,11 @@ def write_project(spec: dict) -> Path:
 
 def write_meta(spec: dict, tests: int, created_at: str) -> None:
     project_dir = PROJECTS_DIR / spec["slug"]
-    files = sorted(list(spec["files"].keys()) + ([] if "LICENSE" in spec["files"] else ["LICENSE"]))
+    files = sorted(
+        str(path.relative_to(project_dir)).replace("\\", "/")
+        for path in project_dir.rglob("*")
+        if path.is_file() and path.name != "meta.json"
+    )
     meta = {
         "slug": spec["slug"],
         "title": spec["title"],
@@ -707,6 +711,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         clean_caches(project_dir)
         write_meta(spec, tests, started)
         update_readme()
+        file_sizes = {
+            str(path.relative_to(project_dir)).replace("\\", "/"): path.stat().st_size
+            for path in sorted(project_dir.rglob("*"))
+            if path.is_file()
+        }
         project = {
             "slug": spec["slug"],
             "title": spec["title"],
@@ -714,14 +723,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "description": spec["description"],
             "topics": spec["topics"],
             "tests": tests,
-            "file_count": len(spec["files"]) + (0 if "LICENSE" in spec["files"] else 1),
-            "file_sizes": {
-                name: len(content.encode("utf-8"))
-                for name, content in sorted(spec["files"].items())
-            },
+            "file_count": len(file_sizes),
+            "file_sizes": file_sizes,
         }
-        if "LICENSE" not in spec["files"]:
-            project["file_sizes"]["LICENSE"] = len(LICENSE_TEXT.encode("utf-8"))
         commit = commit_and_push(spec["slug"], spec["tagline"])
         committed = True
         report.update(status="passed", project=project, commit=commit)
