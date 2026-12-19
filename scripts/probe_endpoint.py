@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Temporary diagnostic: check which parameters disable reasoning from CI."""
+"""Temporary diagnostic: reproduce the exact forge request from CI."""
 
 import json
 import os
@@ -14,14 +14,21 @@ API_KEY = os.environ.get("BEICHEN_API_KEY", "")
 BASE = forge.API_BASE.rstrip("/")
 
 
-def probe(name, extra, messages, max_tokens=150, timeout=120):
+def run(name, max_tokens, temperature, timeout=300):
+    messages = [
+        {"role": "system", "content": forge.SYSTEM_PROMPT},
+        {"role": "user", "content": forge.build_user_prompt([], "2026-12-19")},
+    ]
     payload = {
         "model": forge.MODEL,
         "messages": messages,
         "max_tokens": max_tokens,
         "stream": True,
-        **extra,
+        "thinking": {"type": "disabled"},
+        "reasoning_effort": "none",
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
     request = urllib.request.Request(
         BASE + "/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -35,8 +42,9 @@ def probe(name, extra, messages, max_tokens=150, timeout=120):
     content = 0
     reasoning = 0
     finish = None
-    sample = ""
     started = time.time()
+    last_mark = 0
+    head = ""
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             for raw in response:
@@ -56,39 +64,25 @@ def probe(name, extra, messages, max_tokens=150, timeout=120):
                 delta = choices[0].get("delta") or {}
                 piece = delta.get("content") or ""
                 content += len(piece)
+                if piece and len(head) < 160:
+                    head = (head + piece)[:160]
                 reasoning += len(delta.get("reasoning_content") or "")
-                if piece and not sample:
-                    sample = piece[:60].replace("\n", " ")
                 if choices[0].get("finish_reason"):
                     finish = choices[0]["finish_reason"]
-        print("%-38s content=%-5d reasoning=%-5d finish=%-7s %.1fs sample=%r"
-              % (name, content, reasoning, finish, time.time() - started, sample), flush=True)
+                total = content + reasoning
+                if total - last_mark >= 3000:
+                    last_mark = total
+                    print("  [%s] %.0fs content=%d reasoning=%d" % (name, time.time() - started, content, reasoning), flush=True)
+        print("RESULT %s: content=%d reasoning=%d finish=%s %.1fs head=%r"
+              % (name, content, reasoning, finish, time.time() - started, head[:80]), flush=True)
     except Exception as exc:  # noqa: BLE001
-        print("%-38s ERROR %s: %s" % (name, type(exc).__name__, exc), flush=True)
+        print("RESULT %s: ERROR %s: %s after %.1fs (content=%d reasoning=%d)"
+              % (name, type(exc).__name__, exc, time.time() - started, content, reasoning), flush=True)
 
 
 def main():
-    tiny = [{"role": "user", "content": "Count from 1 to 20, one per line."}]
-    big = [
-        {"role": "system", "content": forge.SYSTEM_PROMPT},
-        {"role": "user", "content": forge.build_user_prompt([], "2026-12-19")},
-    ]
-    variants = [
-        ("thinking+effort_none", {"thinking": {"type": "disabled"}, "reasoning_effort": "none"}),
-        ("thinking+effort_none+kwargs", {"thinking": {"type": "disabled"}, "reasoning_effort": "none",
-                                         "chat_template_kwargs": {"thinking": False}}),
-        ("thinking+effort_none+enable_false", {"thinking": {"type": "disabled"}, "reasoning_effort": "none",
-                                               "enable_thinking": False}),
-        ("effort_none_only", {"reasoning_effort": "none"}),
-        ("thinking_disabled_only", {"thinking": {"type": "disabled"}}),
-    ]
-    print("== tiny prompt ==", flush=True)
-    for name, extra in variants:
-        probe("tiny " + name, extra, tiny)
-    print("== real prompt ==", flush=True)
-    for name, extra in variants:
-        probe("real " + name, extra, big)
-        probe("real " + name + " (repeat)", extra, big)
+    run("exact-forge-mt4500-t0.5", 4500, 0.5)
+    run("mt4500-no-temperature", 4500, None)
     return 0
 
 
