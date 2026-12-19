@@ -10,7 +10,7 @@ index, commits and pushes, and writes a JSON/Markdown report.
 Environment:
   BEICHEN_API_KEY (or AI_API_KEY)   API key for the model endpoint
   AI_API_BASE                       default https://api.beichenapi.com/v1
-  AI_MODEL                          default deepseek-v4-pro
+  AI_MODEL                          default deepseek-v4.1-flash
   GITHUB_TOKEN                      token with contents: write on the repo
   GITHUB_REPOSITORY                 owner/name of the forge repository
   GITHUB_SERVER_URL, GITHUB_RUN_ID  used to build the run URL in reports
@@ -43,7 +43,7 @@ README_END = "<!-- PROJECTS:END -->"
 
 API_BASE = (os.environ.get("AI_API_BASE") or "https://api.beichenapi.com/v1").rstrip("/")
 API_KEY = os.environ.get("BEICHEN_API_KEY") or os.environ.get("AI_API_KEY") or ""
-MODEL = os.environ.get("AI_MODEL") or "deepseek-v4-pro"
+MODEL = os.environ.get("AI_MODEL") or "deepseek-v4.1-flash"
 
 SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+){1,3}$")
 PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")

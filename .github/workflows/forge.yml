@@ -48,7 +48,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BEICHEN_API_KEY: ${{ secrets.BEICHEN_API_KEY }}
           AI_API_BASE: https://api.beichenapi.com/v1
-          AI_MODEL: deepseek-v4-pro
+          AI_MODEL: deepseek-v4.1-flash
           DRILL_FAILURE: ${{ inputs.drill_failure }}
         run: |
           for attempt in 1 2 3; do
