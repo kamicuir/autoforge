@@ -610,8 +610,8 @@ def commit_and_push(slug: str, tagline: str) -> str:
         raise ForgeError("GITHUB_TOKEN and GITHUB_REPOSITORY are required to publish")
     _git(["config", "user.name", "github-actions[bot]"])
     _git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
-    _git(["add", "-A"])
-    if not _git(["status", "--porcelain"]):
+    _git(["add", "projects", "README.md"])
+    if not _git(["diff", "--cached", "--name-only"]):
         raise ForgeError("nothing to commit after generating the project")
     _git(["commit", "-m", "feat(forge): add %s — %s" % (slug, tagline)])
     _git(["pull", "--rebase", "origin", "HEAD"], check=False)
