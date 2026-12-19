@@ -1,0 +1,24 @@
+{
+  "slug": "csv-stat",
+  "title": "CSV Stat",
+  "tagline": "Per-column statistics for CSV files, straight from the command line.",
+  "description": "Reads a CSV header and reports count, empty count, and numeric min/max/mean/median for each column, falling back to shortest and longest values for non-numeric data. Built for data analysts and developers who want a quick column profile without opening a spreadsheet or writing a script.",
+  "topics": [
+    "csv",
+    "cli",
+    "statistics",
+    "data-analysis"
+  ],
+  "created_at": "2026-12-19T09:28:59Z",
+  "model": "deepseek-v4.1-flash",
+  "tests": 8,
+  "files": [
+    "LICENSE",
+    "README.md",
+    "csv_stat/__init__.py",
+    "csv_stat/__main__.py",
+    "csv_stat/core.py",
+    "tests/__init__.py",
+    "tests/test_csv_stat.py"
+  ]
+}
