@@ -11,6 +11,7 @@ Every three days a GitHub Actions workflow asks a large language model to design
 | Project | Pitch | Added |
 |---|---|---|
 | [Cron Explain](projects/cron-explain/) | Parse 5-field cron expressions and explain when they will next fire. | 2026-12-19 |
+| [INI Doctor](projects/ini-doctor/) | Validate, normalize, and lint INI configuration files straight from the command line. | 2026-12-19 |
 
 <!-- PROJECTS:END -->
 

@@ -1,0 +1,25 @@
+{
+  "slug": "ini-doctor",
+  "title": "INI Doctor",
+  "tagline": "Validate, normalize, and lint INI configuration files straight from the command line.",
+  "description": "INI Doctor checks INI-style configuration files for duplicate sections and keys, malformed lines, and missing required keys, reporting each problem with its line number and exiting non-zero when issues exist. It also prints a canonical normalized form with trimmed whitespace, lowercase keys, and single blank lines between sections, making it useful for developers, DevOps engineers, and CI pipelines that need clean, predictable config files.",
+  "topics": [
+    "ini",
+    "config",
+    "cli",
+    "validation",
+    "linter"
+  ],
+  "created_at": "2026-12-19T09:21:51Z",
+  "model": "deepseek-v4.1-flash",
+  "tests": 8,
+  "files": [
+    "LICENSE",
+    "README.md",
+    "ini_doctor/__init__.py",
+    "ini_doctor/__main__.py",
+    "ini_doctor/core.py",
+    "tests/__init__.py",
+    "tests/test_ini_doctor.py"
+  ]
+}
