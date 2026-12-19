@@ -78,7 +78,96 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 
-SYSTEM_PROMPT = """You are a staff open-source engineer who designs and ships small, polished, genuinely useful Python tools.
+BRIEFS = [
+    {
+        "slug": "ini-doctor",
+        "title": "INI Doctor",
+        "brief": "Validate and normalize INI-style configuration files. CLI: `check FILE [--require key1,key2]` "
+                 "reports duplicate sections/keys, malformed lines and missing required keys with line numbers and "
+                 "exits 1 when problems exist; `normalize FILE` prints a canonical form (trimmed whitespace, "
+                 "lowercase keys, single blank line between sections).",
+    },
+    {
+        "slug": "csv-stat",
+        "title": "CSV Stat",
+        "brief": "Print per-column statistics for CSV data. CLI: `csv-stat FILE [--columns a,b] [--json]` reads a "
+                 "header row and reports for each column: count, empty count, numeric min/max/mean/median when "
+                 "numeric, otherwise shortest/longest value; supports `-` for stdin.",
+    },
+    {
+        "slug": "semver-bump",
+        "title": "Semver Bump",
+        "brief": "Work with semantic versions (major.minor.patch with optional -prerelease). CLI: `compare A B` "
+                 "prints -1/0/1; `bump VERSION part` prints the bumped version where part is major|minor|patch; "
+                 "`sort` reads versions from stdin and prints them in ascending order; invalid versions exit 2 "
+                 "with a clear message.",
+    },
+    {
+        "slug": "jsonl-query",
+        "title": "JSONL Query",
+        "brief": "Filter and project JSON Lines records. CLI: `jsonl-query FILE [--where PATH OP VALUE] "
+                 "[--select PATH1,PATH2]` where PATH is dot-separated (e.g. user.age), OP is one of ==,!=,>,>=,<,<=,contains; "
+                 "prints matching records as JSON lines and exits 1 on malformed JSON input.",
+    },
+    {
+        "slug": "slug-forge",
+        "title": "Slug Forge",
+        "brief": "Turn arbitrary titles into clean URL slugs. CLI: `slugify TEXT...` lowercases, transliterates common "
+                 "accented Latin letters, replaces runs of non-alphanumerics with single hyphens and trims hyphens; "
+                 "supports `--max-len N` and `--unique` (adds -2, -3 suffixes for duplicate inputs).",
+    },
+    {
+        "slug": "diffstat-lite",
+        "title": "Diffstat Lite",
+        "brief": "Summarize unified diff text. CLI: `diffstat-lite [FILE] [--json]` reads a unified diff from a file or "
+                 "stdin and prints one row per changed file with added/removed line counts and hunk count, plus a "
+                 "total; handles new and deleted files (`--- /dev/null`, `+++ /dev/null`).",
+    },
+    {
+        "slug": "cidr-split",
+        "title": "CIDR Split",
+        "brief": "IPv4 CIDR calculator. CLI: `cidr-split CIDR [--subnets N] [--json]` prints network address, netmask, "
+                 "broadcast, usable host range and host count; with `--subnets N` splits the block into N equal "
+                 "power-of-two subnets and lists them; invalid input exits 2.",
+    },
+    {
+        "slug": "logfmt-parse",
+        "title": "Logfmt Parse",
+        "brief": "Convert logfmt lines (key=value pairs) into JSON. CLI: `logfmt-parse [FILE]` parses each line into a "
+                 "JSON object, handling quoted values with escapes and bare keys (value true); malformed pairs are "
+                 "reported on stderr with line numbers and `--strict` exits 1 on malformed input.",
+    },
+    {
+        "slug": "env-diff",
+        "title": "Env Diff",
+        "brief": "Compare two .env files. CLI: `env-diff OLD NEW [--mask]` reports keys added, removed and changed "
+                 "(OLD -> NEW) in clear sections; `--mask` hides values of keys containing SECRET, TOKEN, KEY or "
+                 "PASSWORD; blank lines and `#` comments are ignored.",
+    },
+    {
+        "slug": "duration-tool",
+        "title": "Duration Tool",
+        "brief": "Parse and format human durations. CLI: `parse TEXT...` converts strings like 1h30m, 2d4h, 45s, 1w "
+                 "to total seconds; `format SECONDS` prints a compact human form; `add A B` and `sub A B` combine "
+                 "durations; invalid input exits 2.",
+    },
+    {
+        "slug": "backoff-plan",
+        "title": "Backoff Plan",
+        "brief": "Compute deterministic retry backoff schedules. CLI: `plan --attempts N --base S [--factor F] "
+                 "[--cap C] [--seed K]` prints the delay in seconds for each attempt and the cumulative total; with a "
+                 "seed, jitter is deterministic (reproducible) using a simple documented PRNG.",
+    },
+    {
+        "slug": "table-align",
+        "title": "Table Align",
+        "brief": "Align pipe-separated text tables into GitHub-flavoured Markdown tables. CLI: `table-align [FILE] "
+                 "[--pad]` trims cells, pads columns to equal width (display width, counting wide CJK characters as "
+                 "two columns) and emits a header separator row; malformed rows with inconsistent column counts exit 1.",
+    },
+]
+
+SYSTEM_PROMPT = """You are a staff open-source engineer who implements small, polished, genuinely useful Python tools.
 
 Return ONE brand-new project as a single strict JSON object (no markdown fences, no commentary) with exactly this shape:
 {
@@ -107,7 +196,7 @@ Hard requirements:
 6. README.md (25-40 lines): title, one-line pitch, why it exists, features, quick start with realistic copy-pasteable examples whose output matches what the commands really print, how it works (brief), tests, MIT license note. No external images and no links to files that do not exist.
 7. LICENSE: the full MIT License text, Copyright (c) 2026 kamicuir.
 8. No placeholders, TODOs, ellipses, pseudo-code or incomplete files. Every file must be complete and runnable as-is.
-9. Do not duplicate or lightly repackage any project in the EXISTING PROJECTS list. Pick a fresh, distinct idea that a developer would genuinely find useful.
+9. You will be given a concrete PROJECT TO BUILD with a slug, title and brief: implement that project faithfully, use the given slug and title, and do not substitute a different idea.
 10. Clean, well-structured code: type hints, docstrings, small functions, clear error messages, proper exit codes.
 11. Be compact: 2 Python modules totaling 130-220 lines, one test module, a short README. The whole JSON must stay under about 10000 characters so the response finishes quickly and completely; never pad with repetitive tests or long prose.
 12. Before answering, trace every test against your implementation line by line and fix any mismatch.
@@ -150,8 +239,8 @@ def _tail(text: str, limit: int) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def chat(messages: List[dict], max_tokens: int = 4500, temperature: float = 0.5,
-         timeout: float = 280.0, attempts: int = 2) -> str:
+def chat(messages: List[dict], max_tokens: int = 10000, temperature: float = 0.5,
+         timeout: float = 250.0, attempts: int = 2) -> str:
     """Call the chat completions endpoint (streaming) and return the full content."""
     if not API_KEY:
         raise ForgeError("BEICHEN_API_KEY is not configured")
@@ -180,11 +269,11 @@ def chat(messages: List[dict], max_tokens: int = 4500, temperature: float = 0.5,
             },
             method="POST",
         )
+        chunks: List[str] = []
+        finish_reason: Optional[str] = None
+        started = time.time()
+        reported = 0
         try:
-            chunks: List[str] = []
-            finish_reason: Optional[str] = None
-            started = time.time()
-            reported = 0
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 for raw_line in response:
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -210,29 +299,6 @@ def chat(messages: List[dict], max_tokens: int = 4500, temperature: float = 0.5,
                     if received - reported >= 4000:
                         reported = received
                         print("  ... %d chars received (%.0fs)" % (received, time.time() - started), flush=True)
-            content = "".join(chunks)
-            print(
-                "  model stream finished: %d chars in %.1fs (finish_reason=%s, attempt %d)"
-                % (len(content), time.time() - started, finish_reason, attempt),
-                flush=True,
-            )
-            if finish_reason == "length":
-                raise TruncatedOutput(
-                    "model output was cut off at the token limit (finish_reason=length); "
-                    "the project must be more compact so the JSON stays complete",
-                    content,
-                )
-            if finish_reason is None:
-                raise TruncatedOutput(
-                    "model stream ended without a finish_reason (cut off before completion); "
-                    "the project must be more compact so the JSON stays complete",
-                    content,
-                )
-            if not content.strip():
-                raise ForgeError("model returned empty content (finish_reason=%s)" % finish_reason)
-            return content
-        except TruncatedOutput:
-            raise
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -242,10 +308,42 @@ def chat(messages: List[dict], max_tokens: int = 4500, temperature: float = 0.5,
             last_error = "HTTP %s: %s" % (exc.code, _tail(detail, 500))
             if exc.code not in (408, 409, 429) and exc.code < 500:
                 raise ForgeError("model request failed (%s)" % last_error)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            if attempt < attempts:
+                time.sleep(5 * attempt)
+            continue
+        except (TimeoutError, OSError) as exc:
+            partial = "".join(chunks)
+            if partial:
+                raise TruncatedOutput(
+                    "model stream was interrupted after %.0fs (%s) before the answer finished; "
+                    "the project must be more compact so it completes in time" % (time.time() - started, type(exc).__name__),
+                    partial,
+                )
             last_error = "%s: %s" % (type(exc).__name__, exc)
-        if attempt < attempts:
-            time.sleep(5 * attempt)
+            if attempt < attempts:
+                time.sleep(5 * attempt)
+            continue
+        content = "".join(chunks)
+        print(
+            "  model stream finished: %d chars in %.1fs (finish_reason=%s, attempt %d)"
+            % (len(content), time.time() - started, finish_reason, attempt),
+            flush=True,
+        )
+        if finish_reason == "length":
+            raise TruncatedOutput(
+                "model output was cut off at the token limit (finish_reason=length); "
+                "the project must be more compact so the JSON stays complete",
+                content,
+            )
+        if finish_reason is None:
+            raise TruncatedOutput(
+                "model stream ended without a finish_reason (cut off before completion); "
+                "the project must be more compact so the JSON stays complete",
+                content,
+            )
+        if not content.strip():
+            raise ForgeError("model returned empty content (finish_reason=%s)" % finish_reason)
+        return content
     raise ForgeError("model request failed after %d attempts (%s)" % (attempts, _redact(last_error)))
 
 
@@ -255,7 +353,11 @@ def chat(messages: List[dict], max_tokens: int = 4500, temperature: float = 0.5,
 
 
 def extract_json(text: str) -> dict:
-    """Parse the first JSON object from a model response (tolerates fences)."""
+    """Parse a project JSON object from a model response.
+
+    Tolerates code fences and leading prose (some model endpoints mirror the
+    reasoning text into the content stream before the final answer).
+    """
     stripped = text.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
@@ -265,17 +367,25 @@ def extract_json(text: str) -> dict:
             lines = lines[:-1]
         stripped = "\n".join(lines).strip()
     try:
-        return json.loads(stripped)
+        obj = json.loads(stripped)
+        if isinstance(obj, dict):
+            return obj
     except ValueError:
         pass
-    start = stripped.find("{")
-    if start < 0:
+    decoder = json.JSONDecoder()
+    index = stripped.find("{")
+    while index >= 0:
+        try:
+            obj, end = decoder.raw_decode(stripped, index)
+        except ValueError:
+            index = stripped.find("{", index + 1)
+            continue
+        if isinstance(obj, dict) and ("files" in obj or "slug" in obj):
+            return obj
+        index = stripped.find("{", max(end, index + 1))
+    if stripped.find("{") < 0:
         raise ValueError("response does not contain a JSON object")
-    try:
-        obj, _ = json.JSONDecoder().raw_decode(stripped[start:])
-    except ValueError as exc:
-        raise ValueError("could not parse JSON object: %s" % exc)
-    return obj
+    raise ValueError("could not parse a project JSON object from the response")
 
 
 def validate_spec(spec: object, existing_slugs: set) -> List[str]:
@@ -383,19 +493,33 @@ def load_projects() -> List[dict]:
     return projects
 
 
-def build_user_prompt(existing: List[dict], date_str: str) -> str:
+def pick_brief(existing: List[dict]) -> Optional[dict]:
+    used = {item.get("slug") for item in existing}
+    for brief in BRIEFS:
+        if brief["slug"] not in used:
+            return brief
+    return None
+
+
+def build_user_prompt(existing: List[dict], date_str: str, brief: Optional[dict]) -> str:
+    if brief:
+        return (
+            "Create the next project for the autoforge repository (today is %s).\n\n"
+            "PROJECT TO BUILD:\n- slug: %s\n- title: %s\n- brief: %s\n\n"
+            "Implement this brief faithfully and output the JSON object now."
+            % (date_str, brief["slug"], brief["title"], brief["brief"])
+        )
     if existing:
-        lines = [
+        listing = "\n".join(
             "- %s: %s" % (item.get("slug", "?"), item.get("tagline") or item.get("description", ""))
             for item in existing
-        ]
-        listing = "\n".join(lines)
+        )
     else:
         listing = "(none yet)"
     return (
         "Create the next project for the autoforge repository (today is %s).\n\n"
         "EXISTING PROJECTS (do not duplicate or lightly repackage them):\n%s\n\n"
-        "Pick a fresh idea from a different area (developer tooling, text and data formats, "
+        "Pick a fresh, compact idea from a different area (developer tooling, text and data formats, "
         "CLI productivity, encoding, algorithms, testing, file organisation, ...). "
         "Output the JSON object now." % (date_str, listing)
     )
@@ -513,9 +637,12 @@ def repair_prompt(errors: List[str]) -> str:
 
 def generate_project(existing: List[dict], rounds: List[dict]) -> Tuple[dict, Path, int]:
     date_str = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    brief = pick_brief(existing)
+    if brief:
+        print("Brief: %s (%s)" % (brief["slug"], brief["title"]), flush=True)
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": build_user_prompt(existing, date_str)},
+        {"role": "user", "content": build_user_prompt(existing, date_str, brief)},
     ]
     existing_slugs = {item.get("slug", "") for item in existing}
     last_errors: List[str] = []
